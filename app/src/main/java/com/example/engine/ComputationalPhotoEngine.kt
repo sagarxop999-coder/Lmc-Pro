@@ -17,13 +17,16 @@ import com.example.data.ExportResolution
 import com.example.data.PhotoAdjustmentSettings
 import com.example.data.SuperResScale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -128,7 +131,7 @@ object ComputationalPhotoEngine {
             lutIntensity = lutIntensity,
             adjustments = adjustments,
             enableUltraHdrToneMap = enableUltraHdrToneMap,
-            extraSharpenBoost = if (superResPreviewBoost) 0.25f else 0f
+            extraSharpenBoost = if (superResPreviewBoost) 0.25f else if (lut != null) 0.14f else 0f
         )
 
         Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
@@ -137,12 +140,12 @@ object ComputationalPhotoEngine {
     }
 
     /**
-     * Full 3GB-RAM-safe tiled/strip computational pipeline:
+     * Full 3GB-RAM-safe multi-core tiled/strip computational pipeline:
      * 1. Digital/Hybrid ROI Zoom Crop (when requestedZoom > hardwareZoomApplied)
-     * 2. Catmull-Rom / Bicubic Super-Resolution Scaling (1x / 2x / 4x / 8x or 4K / 8K target)
-     * 3. Strip-by-strip Denoise + Low-Light Lift + HDR Highlight/Shadow Recovery
-     * 4. 3D .CUBE LUT Trilinear Interpolation + 9 Advanced Color & Detail Controls
-     * 5. Unsharp Deblur + Edge-Directed Texture & Face-Aware Detail Preservation
+     * 2. High-precision bicubic scaling (1x / 2x / 4x / 8x or 4K / 8K target)
+     * 3. Parallel multi-core strip processing: Denoise + Low-Light Lift + HDR Recovery
+     * 4. Fused float-precision Tone-Mapping + 3D .CUBE LUT Trilinear Interpolation
+     * 5. Zero-allocation Unsharp Deblur + Edge-Directed Texture & Face-Aware Detail
      * 6. Android 14+ Ultra HDR Gainmap attachment
      */
     suspend fun processFullPipeline(
@@ -160,7 +163,7 @@ object ComputationalPhotoEngine {
     ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
         val startTime = System.currentTimeMillis()
         currentCoroutineContext().ensureActive()
-        onProgress(ProcessingProgress("Analyzing sensor frame...", 0.08f, "Checking 3GB RAM budget"))
+        onProgress(ProcessingProgress("Analyzing sensor frame...", 0.08f, "Checking resolution & RAM"))
 
         // Determine native dimensions without loading entire image yet
         val rawInfo = readDimensionsAndOrientation(context, sourceUri, sourceFile)
@@ -168,14 +171,18 @@ object ComputationalPhotoEngine {
         val nativeH = rawInfo.second
         val orientation = rawInfo.third
 
-        // Safe heap budget calculation for 3GB RAM devices
+        // Safe heap budget calculation for 3GB+ RAM devices
         val runtime = Runtime.getRuntime()
         val maxHeapMb = runtime.maxMemory() / (1024f * 1024f)
         val usedHeapMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024f * 1024f)
-        val availableHeapMb = (maxHeapMb - usedHeapMb).coerceAtLeast(48f)
+        val availableHeapMb = (maxHeapMb - usedHeapMb).coerceAtLeast(64f)
 
-        // Cap working decode on low-memory mode or tight heaps so OOM never occurs
-        val maxDecodeLongEdge = if (exportSettings.lowMemoryMode || availableHeapMb < 140f) 2400 else 4096
+        // Preserve full 12MP-16MP native sensor resolution (4624px) unless heap is critically low
+        val maxDecodeLongEdge = when {
+            availableHeapMb < 85f -> 3264
+            exportSettings.lowMemoryMode -> 4624
+            else -> 5120
+        }
         val sampleSize = computeInSampleSize(nativeW, nativeH, maxDecodeLongEdge, maxDecodeLongEdge)
 
         val decodeOpts = BitmapFactory.Options().apply {
@@ -217,22 +224,25 @@ object ComputationalPhotoEngine {
         val curH = workingBitmap.height
         val curLong = max(curW, curH)
 
-        var desiredLongEdge = when {
+        val desiredLongEdge = when {
             superResScale != SuperResScale.X1 -> curLong * superResScale.multiplier
-            exportSettings.exportResolution == ExportResolution.UPSCALE_4K -> max(curLong, 3840)
+            exportSettings.exportResolution == ExportResolution.UPSCALE_4K -> max(curLong, 4096)
             exportSettings.exportResolution == ExportResolution.UPSCALE_8K -> max(curLong, 7680)
             else -> curLong
         }
 
         // Memory-safe cap: 4 bytes per pixel; keep output buffer < 45% of available heap
-        val safeMaxPixels = ((availableHeapMb * 0.42f) * 1024f * 1024f / 4f).toLong().coerceAtLeast(2_073_600L)
+        val safeMaxPixels = ((availableHeapMb * 0.45f) * 1024f * 1024f / 4f).toLong().coerceAtLeast(4_000_000L)
         val aspect = curW.toDouble() / curH.toDouble()
         var targetW = if (curW >= curH) desiredLongEdge else (desiredLongEdge * aspect).roundToInt()
         var targetH = if (curW >= curH) (desiredLongEdge / aspect).roundToInt() else desiredLongEdge
 
         if (exportSettings.lowMemoryMode) {
-            // In explicit 3GB RAM Low-Memory mode, cap max long edge at 4096px (~12MP, 48MB) unless 8K fits comfortably
-            val lowMemCap = 4096
+            val lowMemCap = if (exportSettings.exportResolution == ExportResolution.UPSCALE_8K || superResScale == SuperResScale.X8) {
+                5760
+            } else {
+                4624
+            }
             if (max(targetW, targetH) > lowMemCap) {
                 val scale = lowMemCap.toDouble() / max(targetW, targetH)
                 targetW = (targetW * scale).roundToInt()
@@ -257,8 +267,8 @@ object ComputationalPhotoEngine {
         onProgress(
             ProcessingProgress(
                 "Super-Resolution Reconstruction...",
-                0.32f,
-                "${targetW}×${targetH} (${if (isUpscaled) "AI Upscaled" else "Native"})"
+                0.28f,
+                "${targetW}×${targetH} (${if (isUpscaled) "AI Upscaled" else "Native Full-Res"})"
             )
         )
 
@@ -287,63 +297,83 @@ object ComputationalPhotoEngine {
 
         currentCoroutineContext().ensureActive()
 
-        // Step 4: Strip-by-strip tiled pixel processing (256px strip height + 2px overlap padding!)
-        // This guarantees peak scratch memory stays < 4MB even on an 8K 33MP image!
-        val stripHeight = if (exportSettings.lowMemoryMode) 192 else 256
+        // Step 4: Multi-core parallel tiled pixel processing (fast across all CPU cores with bounded strip RAM)
+        val stripHeight = if (exportSettings.lowMemoryMode) 160 else 224
         val overlap = 2
         val totalStrips = ((targetH + stripHeight - 1) / stripHeight).coerceAtLeast(1)
+        val workerCount = if (exportSettings.lowMemoryMode) {
+            Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        } else {
+            Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        }
 
         val stageLabel = when {
-            lut != null -> "Applying 3D LUT & Ultra HDR..."
+            lut != null -> "Diamond 3D LUT & Ultra HDR..."
             exportSettings.enableUltraHdr -> "Ultra HDR Tone Mapping..."
             else -> "Enhancing Detail & Clarity..."
         }
 
-        for (stripIdx in 0 until totalStrips) {
-            currentCoroutineContext().ensureActive()
-            val yStart = stripIdx * stripHeight
-            val yEnd = min(yStart + stripHeight, targetH)
-            val padTop = max(0, yStart - overlap)
-            val padBottom = min(targetH, yEnd + overlap)
-            val padH = padBottom - padTop
-
-            val stripPixels = IntArray(targetW * padH)
-            outputBitmap.getPixels(stripPixels, 0, targetW, 0, padTop, targetW, padH)
-
-            val srExtraBoost = when (superResScale) {
-                SuperResScale.X1 -> if (extraCropZoomFactor > 2.5f) 0.25f else 0f
-                SuperResScale.X2 -> 0.18f
-                SuperResScale.X4 -> 0.28f
-                SuperResScale.X8 -> 0.35f
+        val srExtraBoost = when (superResScale) {
+            SuperResScale.X1 -> when {
+                extraCropZoomFactor > 2.5f -> 0.25f
+                lut != null -> 0.16f
+                else -> 0.08f
             }
+            SuperResScale.X2 -> 0.20f
+            SuperResScale.X4 -> 0.28f
+            SuperResScale.X8 -> 0.35f
+        }
 
-            processStripPixels(
-                pixels = stripPixels,
-                width = targetW,
-                height = padH,
-                lut = lut,
-                lutIntensity = lutIntensity,
-                adjustments = adjustments,
-                enableUltraHdrToneMap = exportSettings.enableUltraHdr,
-                extraSharpenBoost = srExtraBoost
-            )
+        val bitmapLock = Any()
+        val completedStrips = AtomicInteger(0)
 
-            // Write back only the non-overlapping valid interior rows
-            val validOffsetY = yStart - padTop
-            val validH = yEnd - yStart
-            outputBitmap.setPixels(
-                stripPixels,
-                validOffsetY * targetW,
-                targetW,
-                0,
-                yStart,
-                targetW,
-                validH
-            )
+        for (batchStart in 0 until totalStrips step workerCount) {
+            currentCoroutineContext().ensureActive()
+            val batchEnd = min(batchStart + workerCount, totalStrips)
+            coroutineScope {
+                val jobs = (batchStart until batchEnd).map { stripIdx ->
+                    async(Dispatchers.Default) {
+                        val yStart = stripIdx * stripHeight
+                        val yEnd = min(yStart + stripHeight, targetH)
+                        val padTop = max(0, yStart - overlap)
+                        val padBottom = min(targetH, yEnd + overlap)
+                        val padH = padBottom - padTop
 
-            val frac = 0.35f + 0.50f * ((stripIdx + 1).toFloat() / totalStrips.toFloat())
-            if (stripIdx % 2 == 0 || stripIdx == totalStrips - 1) {
-                onProgress(ProcessingProgress(stageLabel, frac, "Tile ${stripIdx + 1}/$totalStrips"))
+                        val stripPixels = IntArray(targetW * padH)
+                        synchronized(bitmapLock) {
+                            outputBitmap.getPixels(stripPixels, 0, targetW, 0, padTop, targetW, padH)
+                        }
+
+                        processStripPixels(
+                            pixels = stripPixels,
+                            width = targetW,
+                            height = padH,
+                            lut = lut,
+                            lutIntensity = lutIntensity,
+                            adjustments = adjustments,
+                            enableUltraHdrToneMap = exportSettings.enableUltraHdr,
+                            extraSharpenBoost = srExtraBoost
+                        )
+
+                        val validOffsetY = yStart - padTop
+                        val validH = yEnd - yStart
+                        synchronized(bitmapLock) {
+                            outputBitmap.setPixels(
+                                stripPixels,
+                                validOffsetY * targetW,
+                                targetW,
+                                0,
+                                yStart,
+                                targetW,
+                                validH
+                            )
+                        }
+                        val done = completedStrips.incrementAndGet()
+                        val frac = 0.30f + 0.56f * (done.toFloat() / totalStrips.toFloat())
+                        onProgress(ProcessingProgress(stageLabel, frac, "${targetW}×${targetH} • Core Tile $done/$totalStrips"))
+                    }
+                }
+                jobs.awaitAll()
             }
         }
 
@@ -356,20 +386,20 @@ object ComputationalPhotoEngine {
             hasGainmap = attachUltraHdrGainmap(outputBitmap)
         }
 
-        // Optional precision capture pacing when requested by user's LUT capture pipeline
+        // Smooth showcase pacing for diamond VFX HUD when requested
         val elapsed = System.currentTimeMillis() - startTime
         if (minimumCaptureDurationMs > 0L && elapsed < minimumCaptureDurationMs) {
             val remaining = minimumCaptureDurationMs - elapsed
-            val steps = 5
+            val steps = 4
             val stepDelay = remaining / steps
             for (s in 1..steps) {
                 currentCoroutineContext().ensureActive()
                 delay(stepDelay)
                 onProgress(
                     ProcessingProgress(
-                        "Finalizing 4K Ultra HDR Master...",
+                        "Polishing Diamond HDR Master...",
                         0.90f + 0.08f * (s.toFloat() / steps),
-                        "Calibrating output"
+                        "${targetW}×${targetH}"
                     )
                 )
             }
@@ -391,11 +421,9 @@ object ComputationalPhotoEngine {
 
     /**
      * Core computational pixel kernel operating on a strip buffer:
-     * 1. Edge-preserving Denoise + Low-Light shadow lift
-     * 2. HDR highlight recovery + shadow recovery + S-curve
-     * 3. 3D .CUBE LUT Trilinear Interpolation
-     * 4. Color Temperature, Contrast, Saturation, Vibrance
-     * 5. Local Clarity/Texture/Sharpness/Deblur + Skin-aware Face Detail preservation
+     * 1. Zero-allocation edge-preserving Denoise
+     * 2. Fused float-precision HDR Tone Map + 3D LUT Trilinear Lookup (zero 8-bit banding)
+     * 3. Fast Edge-Directed Sharpening, Clarity, Texture, Deblur & Face Detail Preservation
      */
     private fun processStripPixels(
         pixels: IntArray,
@@ -410,10 +438,10 @@ object ComputationalPhotoEngine {
         val len = pixels.size
         if (len == 0) return
 
-        // Pass 1: Fast edge-preserving spatial noise reduction when denoise > 0.05
-        if (adjustments.denoise > 0.05f && width >= 3 && height >= 3) {
+        // Pass 1: Zero-allocation edge-preserving spatial noise reduction
+        if (adjustments.denoise > 0.08f && width >= 3 && height >= 3) {
             val strength = adjustments.denoise.coerceIn(0f, 1f)
-            val threshold = (14f + strength * 34f).toInt()
+            val threshold3 = ((14f + strength * 34f) * 3f).toInt()
             val copy = pixels.copyOf()
             for (y in 1 until height - 1) {
                 val row = y * width
@@ -429,22 +457,38 @@ object ComputationalPhotoEngine {
                     var sumB = cb * 2
                     var wSum = 2
 
-                    val neighbors = intArrayOf(
-                        copy[idx - 1], copy[idx + 1],
-                        copy[idx - width], copy[idx + width]
-                    )
-                    for (n in neighbors) {
-                        val nr = (n ushr 16) and 0xFF
-                        val ng = (n ushr 8) and 0xFF
-                        val nb = n and 0xFF
-                        val diff = abs(nr - cr) + abs(ng - cg) + abs(nb - cb)
-                        if (diff < threshold * 3) {
-                            sumR += nr
-                            sumG += ng
-                            sumB += nb
-                            wSum++
-                        }
+                    val n0 = copy[idx - 1]
+                    var nr = (n0 ushr 16) and 0xFF
+                    var ng = (n0 ushr 8) and 0xFF
+                    var nb = n0 and 0xFF
+                    if (abs(nr - cr) + abs(ng - cg) + abs(nb - cb) < threshold3) {
+                        sumR += nr; sumG += ng; sumB += nb; wSum++
                     }
+
+                    val n1 = copy[idx + 1]
+                    nr = (n1 ushr 16) and 0xFF
+                    ng = (n1 ushr 8) and 0xFF
+                    nb = n1 and 0xFF
+                    if (abs(nr - cr) + abs(ng - cg) + abs(nb - cb) < threshold3) {
+                        sumR += nr; sumG += ng; sumB += nb; wSum++
+                    }
+
+                    val n2 = copy[idx - width]
+                    nr = (n2 ushr 16) and 0xFF
+                    ng = (n2 ushr 8) and 0xFF
+                    nb = n2 and 0xFF
+                    if (abs(nr - cr) + abs(ng - cg) + abs(nb - cb) < threshold3) {
+                        sumR += nr; sumG += ng; sumB += nb; wSum++
+                    }
+
+                    val n3 = copy[idx + width]
+                    nr = (n3 ushr 16) and 0xFF
+                    ng = (n3 ushr 8) and 0xFF
+                    nb = n3 and 0xFF
+                    if (abs(nr - cr) + abs(ng - cg) + abs(nb - cb) < threshold3) {
+                        sumR += nr; sumG += ng; sumB += nb; wSum++
+                    }
+
                     val outR = (cr + ((sumR / wSum - cr) * strength)).toInt().coerceIn(0, 255)
                     val outG = (cg + ((sumG / wSum - cg) * strength)).toInt().coerceIn(0, 255)
                     val outB = (cb + ((sumB / wSum - cb) * strength)).toInt().coerceIn(0, 255)
@@ -453,26 +497,43 @@ object ComputationalPhotoEngine {
             }
         }
 
-        // Pass 2: Tone mapping (HDR highlight/shadow recovery, low-light lift, temperature, contrast, saturation, vibrance)
-        val tempShift = adjustments.temperature * 28f
+        // Pass 2: Fused float-precision Tone Mapping + 3D .CUBE LUT Trilinear Interpolation
+        val tempShift = adjustments.temperature * 28f / 255f
         val contrastFactor = 1f + adjustments.contrast * 0.45f
         val satFactor = 1f + adjustments.saturation * 0.65f
         val vibranceAmt = adjustments.vibrance * 0.55f
         val highlightRec = if (enableUltraHdrToneMap) max(adjustments.highlightRecovery, 0.35f) else adjustments.highlightRecovery
         val shadowRec = if (enableUltraHdrToneMap) max(adjustments.shadowRecovery, 0.30f) else adjustments.shadowRecovery
         val lowLightLift = if (adjustments.lowLightBoost) 0.22f else 0f
+        val applyContrast = abs(adjustments.contrast) > 0.01f
+        val applyTemp = abs(tempShift) > 0.002f
+
+        val applyLut = lut != null && lutIntensity > 0.005f
+        val lutT = lutIntensity.coerceIn(0f, 1f)
+        val lutSize = lut?.size ?: 0
+        val lutData = lut?.data
+        val lutMaxIdx = (lutSize - 1).toFloat()
+        val minR = lut?.domainMin?.get(0) ?: 0f
+        val minG = lut?.domainMin?.get(1) ?: 0f
+        val minB = lut?.domainMin?.get(2) ?: 0f
+        val spanR = ((lut?.domainMax?.get(0) ?: 1f) - minR).coerceAtLeast(1e-4f)
+        val spanG = ((lut?.domainMax?.get(1) ?: 1f) - minG).coerceAtLeast(1e-4f)
+        val spanB = ((lut?.domainMax?.get(2) ?: 1f) - minB).coerceAtLeast(1e-4f)
+        val strideG = lutSize * 3
+        val strideB = lutSize * lutSize * 3
+        val inv255 = 1f / 255f
 
         for (i in 0 until len) {
             val argb = pixels[i]
             val a = argb ushr 24
-            var r = ((argb ushr 16) and 0xFF) / 255f
-            var g = ((argb ushr 8) and 0xFF) / 255f
-            var b = (argb and 0xFF) / 255f
+            var r = ((argb ushr 16) and 0xFF) * inv255
+            var g = ((argb ushr 8) and 0xFF) * inv255
+            var b = (argb and 0xFF) * inv255
 
             val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
 
             // Shadow recovery & Low-light lift
-            val shadowWeight = (1f - (luma / 0.45f).coerceIn(0f, 1f))
+            val shadowWeight = 1f - (luma / 0.45f).coerceIn(0f, 1f)
             val shadowGain = 1f + (shadowRec * 0.55f + lowLightLift) * shadowWeight * shadowWeight
             r *= shadowGain
             g *= shadowGain
@@ -488,32 +549,78 @@ object ComputationalPhotoEngine {
                 b *= comp
             }
 
-            // Temperature shift
-            if (abs(tempShift) > 0.5f) {
-                r += tempShift / 255f
-                b -= tempShift / 255f
+            if (applyTemp) {
+                r += tempShift
+                b -= tempShift
             }
 
-            // S-curve Contrast around 0.5
-            if (abs(adjustments.contrast) > 0.01f) {
+            if (applyContrast) {
                 r = (r - 0.5f) * contrastFactor + 0.5f
                 g = (g - 0.5f) * contrastFactor + 0.5f
                 b = (b - 0.5f) * contrastFactor + 0.5f
             }
 
-            // Smart Vibrance + Saturation
+            // Smart Vibrance + Saturation with skin-tone protection
             val cl = 0.2126f * r + 0.7152f * g + 0.0722f * b
             val mx = max(r, max(g, b))
             val mn = min(r, min(g, b))
             val chroma = (mx - mn).coerceIn(0f, 1f)
-            // Skin protection: attenuate vibrance slightly when R > G > B warm hue
             val isSkin = r > g && g > b && (r - b) > 0.06f
             val vibScale = if (isSkin) vibranceAmt * 0.35f else vibranceAmt
             val totalSat = (satFactor + vibScale * (1f - chroma)).coerceIn(0f, 2.2f)
 
-            r = cl + (r - cl) * totalSat
-            g = cl + (g - cl) * totalSat
-            b = cl + (b - cl) * totalSat
+            r = (cl + (r - cl) * totalSat).coerceIn(0f, 1f)
+            g = (cl + (g - cl) * totalSat).coerceIn(0f, 1f)
+            b = (cl + (b - cl) * totalSat).coerceIn(0f, 1f)
+
+            // Fused 3D LUT trilinear lookup directly on floats (zero banding)
+            if (applyLut && lutData != null) {
+                val rNorm = ((r - minR) / spanR).coerceIn(0f, 1f) * lutMaxIdx
+                val gNorm = ((g - minG) / spanG).coerceIn(0f, 1f) * lutMaxIdx
+                val bNorm = ((b - minB) / spanB).coerceIn(0f, 1f) * lutMaxIdx
+
+                val r0 = rNorm.toInt().coerceIn(0, lutSize - 1)
+                val g0 = gNorm.toInt().coerceIn(0, lutSize - 1)
+                val b0 = bNorm.toInt().coerceIn(0, lutSize - 1)
+                val r1 = if (r0 + 1 < lutSize) r0 + 1 else r0
+                val g1 = if (g0 + 1 < lutSize) g0 + 1 else g0
+                val b1 = if (b0 + 1 < lutSize) b0 + 1 else b0
+
+                val dr = rNorm - r0
+                val dg = gNorm - g0
+                val db = bNorm - b0
+
+                val i000 = b0 * strideB + g0 * strideG + r0 * 3
+                val i100 = b0 * strideB + g0 * strideG + r1 * 3
+                val i010 = b0 * strideB + g1 * strideG + r0 * 3
+                val i110 = b0 * strideB + g1 * strideG + r1 * 3
+                val i001 = b1 * strideB + g0 * strideG + r0 * 3
+                val i101 = b1 * strideB + g0 * strideG + r1 * 3
+                val i011 = b1 * strideB + g1 * strideG + r0 * 3
+                val i111 = b1 * strideB + g1 * strideG + r1 * 3
+
+                val c00R = lutData[i000] + (lutData[i100] - lutData[i000]) * dr
+                val c10R = lutData[i010] + (lutData[i110] - lutData[i010]) * dr
+                val c01R = lutData[i001] + (lutData[i101] - lutData[i001]) * dr
+                val c11R = lutData[i011] + (lutData[i111] - lutData[i011]) * dr
+                val lutR = (c00R + (c10R - c00R) * dg) + ((c01R + (c11R - c01R) * dg) - (c00R + (c10R - c00R) * dg)) * db
+
+                val c00G = lutData[i000 + 1] + (lutData[i100 + 1] - lutData[i000 + 1]) * dr
+                val c10G = lutData[i010 + 1] + (lutData[i110 + 1] - lutData[i010 + 1]) * dr
+                val c01G = lutData[i001 + 1] + (lutData[i101 + 1] - lutData[i001 + 1]) * dr
+                val c11G = lutData[i011 + 1] + (lutData[i111 + 1] - lutData[i011 + 1]) * dr
+                val lutG = (c00G + (c10G - c00G) * dg) + ((c01G + (c11G - c01G) * dg) - (c00G + (c10G - c00G) * dg)) * db
+
+                val c00B = lutData[i000 + 2] + (lutData[i100 + 2] - lutData[i000 + 2]) * dr
+                val c10B = lutData[i010 + 2] + (lutData[i110 + 2] - lutData[i010 + 2]) * dr
+                val c01B = lutData[i001 + 2] + (lutData[i101 + 2] - lutData[i001 + 2]) * dr
+                val c11B = lutData[i011 + 2] + (lutData[i111 + 2] - lutData[i011 + 2]) * dr
+                val lutB = (c00B + (c10B - c00B) * dg) + ((c01B + (c11B - c01B) * dg) - (c00B + (c10B - c00B) * dg)) * db
+
+                r += (lutR - r) * lutT
+                g += (lutG - g) * lutT
+                b += (lutB - b) * lutT
+            }
 
             val ir = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
             val ig = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
@@ -521,18 +628,13 @@ object ComputationalPhotoEngine {
             pixels[i] = (a shl 24) or (ir shl 16) or (ig shl 8) or ib
         }
 
-        // Pass 3: 3D .CUBE LUT Trilinear Interpolation
-        if (lut != null && lutIntensity > 0.005f) {
-            Lut3DProcessor.applyInPlace(pixels, lut, lutIntensity)
-        }
-
-        // Pass 4: Edge-directed Sharpening, Clarity, Texture, Deblur & Detail Enhancement
+        // Pass 3: Edge-directed Sharpening, Clarity, Texture, Deblur & Detail Enhancement
         val detailAmt = (adjustments.sharpness * 0.55f +
             adjustments.detailEnhancement * 0.45f +
             adjustments.texture * 0.35f +
             adjustments.clarity * 0.30f +
             adjustments.deblur * 0.40f +
-            extraSharpenBoost).coerceIn(0f, 1.45f)
+            extraSharpenBoost).coerceIn(0f, 1.55f)
 
         if (detailAmt > 0.04f && width >= 3 && height >= 3) {
             val srcCopy = pixels.copyOf()

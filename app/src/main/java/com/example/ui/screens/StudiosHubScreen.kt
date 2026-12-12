@@ -95,8 +95,8 @@ fun StudiosHubScreen(
         ),
         StudioTile(
             title = "LUT Import",
-            subtitle = "Import .CUBE 3D LUT files & assign categories",
-            badge = ".CUBE 17³–64³",
+            subtitle = "Import .CUBE LUTs & LMC .XML configs to shoot with",
+            badge = ".CUBE / .XML",
             icon = Icons.Default.FileUpload,
             accent = CyanAccent,
             testTag = "hub_lut_import",

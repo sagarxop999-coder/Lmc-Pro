@@ -342,8 +342,8 @@ fun LutImportScreen(
     }
 
     StudioScaffold(
-        title = "Import .CUBE LUT",
-        subtitle = "3D & 1D Adobe / DaVinci .CUBE Parser",
+        title = "Import LUT / LMC XML",
+        subtitle = "3D .CUBE & LMC 8.4 .XML Universal Parser",
         onBack = onBack
     ) { modifier ->
         Column(
@@ -371,13 +371,13 @@ fun LutImportScreen(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = if (pickedUri == null) "Select a .CUBE LUT from Android Storage" else "Selected: ${pickedUri?.lastPathSegment ?: "LUT File"}",
+                        text = if (pickedUri == null) "Select a .CUBE LUT or LMC .XML Config" else "Selected: ${pickedUri?.lastPathSegment ?: "LUT / XML File"}",
                         style = MaterialTheme.typography.titleSmall,
                         color = TextPrimary
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Supports standard 17³, 33³, and 64³ 3D .cube lookup tables as well as 1D LUT conversion.",
+                        text = "Supports 17³, 33³, 64³ 3D .cube files, 1D LUTs, and LMC 8.4 .xml configs calibrated to run smoothly on every Android device.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -387,7 +387,7 @@ fun LutImportScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = PixelBlue, contentColor = AmoledBlack),
                         modifier = Modifier.testTag("pick_cube_file_button")
                     ) {
-                        Text("Browse Storage for .CUBE")
+                        Text("Browse Storage (.CUBE / .XML)")
                     }
                 }
             }
@@ -498,7 +498,8 @@ fun LutLibraryScreen(
     viewModel: LmcCameraViewModel,
     onBack: () -> Unit,
     onOpenImport: () -> Unit,
-    onOpenLutStudio: () -> Unit
+    onOpenLutStudio: () -> Unit,
+    onShootWithLut: () -> Unit
 ) {
     val allLuts by viewModel.allLuts.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
@@ -609,7 +610,10 @@ fun LutLibraryScreen(
                     LutLibraryCard(
                         lut = lut,
                         isActive = isActive,
-                        onActivate = { viewModel.selectLut(lut) },
+                        onActivate = {
+                            viewModel.selectLut(lut)
+                            onShootWithLut()
+                        },
                         onPreviewInStudio = {
                             viewModel.selectLut(lut)
                             onOpenLutStudio()
@@ -711,7 +715,7 @@ private fun LutLibraryCard(
                     ),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text(if (isActive) "Active in Camera" else "Use in Camera")
+                    Text(if (isActive) "Shoot Now (Active)" else "Select & Shoot")
                 }
                 OutlinedButton(
                     onClick = onPreviewInStudio,

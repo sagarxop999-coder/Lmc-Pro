@@ -2,14 +2,13 @@ package com.example.camera
 
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
+import android.media.CamcorderProfile
+import android.media.MediaCodecList
 import android.os.Build
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
-import androidx.camera.core.DynamicRange
-import androidx.camera.video.Quality
-import androidx.camera.video.Recorder
 import java.util.Locale
 
 enum class ZoomType(val badge: String) {
@@ -28,6 +27,7 @@ data class CameraHardwareCapabilities(
     val supportsOpticalStabilization: Boolean = false,
     val supportsVideoStabilization: Boolean = false,
     val supports4kVideo: Boolean = false,
+    val hasVideoEncoderProfiles: Boolean = true,
     val focalLengthsText: String = "Standard"
 )
 
@@ -40,6 +40,52 @@ data class ZoomTelemetry(
 )
 
 object CameraCapabilitiesInspector {
+
+    private val cameraXStandardQualities = intArrayOf(
+        CamcorderProfile.QUALITY_2160P,
+        CamcorderProfile.QUALITY_1080P,
+        CamcorderProfile.QUALITY_720P,
+        CamcorderProfile.QUALITY_480P
+    )
+
+    private fun isVideoEncoderSupported(mimeType: String?, width: Int, height: Int): Boolean {
+        if (mimeType.isNullOrBlank() || width <= 0 || height <= 0) return false
+        return runCatching {
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            codecs.any { info ->
+                if (!info.isEncoder) return@any false
+                val matchedType = info.supportedTypes.firstOrNull { it.equals(mimeType, ignoreCase = true) }
+                    ?: return@any false
+                val videoCaps = info.getCapabilitiesForType(matchedType).videoCapabilities
+                videoCaps?.isSizeSupported(width, height) == true
+            }
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
+    @OptIn(ExperimentalCamera2Interop::class)
+    fun hasValidEncoderProfile(cameraInfo: CameraInfo, quality: Int): Boolean {
+        val cam2 = runCatching { Camera2CameraInfo.from(cameraInfo) }.getOrNull() ?: return false
+        val camIdStr = cam2.cameraId
+        val camIdInt = camIdStr.toIntOrNull() ?: return false
+        if (!runCatching { CamcorderProfile.hasProfile(camIdInt, quality) }.getOrDefault(false)) {
+            return false
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val encoderProfiles = runCatching { CamcorderProfile.getAll(camIdStr, quality) }.getOrNull()
+            encoderProfiles?.videoProfiles?.any { vp ->
+                vp.width > 0 && vp.height > 0 && vp.frameRate > 0 &&
+                    isVideoEncoderSupported(vp.mediaType, vp.width, vp.height)
+            } == true
+        } else {
+            val profile = runCatching { CamcorderProfile.get(camIdInt, quality) }.getOrNull()
+            profile != null && profile.videoFrameWidth > 0 && profile.videoFrameHeight > 0
+        }
+    }
+
+    fun hasAnyEncoderProfile(cameraInfo: CameraInfo): Boolean {
+        return cameraXStandardQualities.any { q -> hasValidEncoderProfile(cameraInfo, q) }
+    }
 
     @OptIn(ExperimentalCamera2Interop::class)
     fun inspect(cameraInfo: CameraInfo): CameraHardwareCapabilities {
@@ -75,9 +121,9 @@ object CameraCapabilitiesInspector {
             if ((focalLengths?.maxOrNull() ?: 0f) > 12f) 3.0f else 2.0f
         } else 999f
 
-        val videoCaps = runCatching { Recorder.getVideoCapabilities(cameraInfo) }.getOrNull()
-        val supportedQualities = videoCaps?.getSupportedQualities(DynamicRange.SDR).orEmpty()
-        val supports4k = supportedQualities.contains(Quality.UHD)
+        val hasProfiles = hasAnyEncoderProfile(cameraInfo)
+        val supports4k = hasProfiles && hasValidEncoderProfile(cameraInfo, CamcorderProfile.QUALITY_2160P)
+
         val supportsVideoStab = runCatching {
             val videoStabModes = cam2?.getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
@@ -95,6 +141,7 @@ object CameraCapabilitiesInspector {
             supportsOpticalStabilization = supportsOis,
             supportsVideoStabilization = supportsVideoStab || supportsOis,
             supports4kVideo = supports4k,
+            hasVideoEncoderProfiles = hasProfiles,
             focalLengthsText = focalText
         )
     }

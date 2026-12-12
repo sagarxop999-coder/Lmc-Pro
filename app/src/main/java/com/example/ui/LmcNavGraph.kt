@@ -77,7 +77,8 @@ fun Lmc8NavGraph(
                 viewModel = viewModel,
                 onBack = { navController.popBackStack() },
                 onImportComplete = {
-                    navController.popBackStack()
+                    viewModel.setCaptureMode(CaptureMode.LUTS_MANU)
+                    navController.popBackStack(CameraRoute, inclusive = false)
                 }
             )
         }
@@ -87,7 +88,11 @@ fun Lmc8NavGraph(
                 viewModel = viewModel,
                 onBack = { navController.popBackStack() },
                 onOpenImport = { navController.navigate(LutImportRoute) },
-                onOpenLutStudio = { navController.navigate(LutStudioRoute) }
+                onOpenLutStudio = { navController.navigate(LutStudioRoute) },
+                onShootWithLut = {
+                    viewModel.setCaptureMode(CaptureMode.LUTS_MANU)
+                    navController.popBackStack(CameraRoute, inclusive = false)
+                }
             )
         }
 

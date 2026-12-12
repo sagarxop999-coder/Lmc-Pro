@@ -28,6 +28,9 @@ interface LutDao {
     suspend fun insertAllLuts(luts: List<LutEntity>)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertBuiltInsIfMissing(luts: List<LutEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertCategory(category: LutCategoryEntity)
 
     @Query("UPDATE luts SET isFavorite = :favorite WHERE id = :id")
@@ -35,6 +38,9 @@ interface LutDao {
 
     @Query("UPDATE luts SET category = :category WHERE id = :id")
     suspend fun updateCategory(id: String, category: String)
+
+    @Query("UPDATE luts SET name = :name, category = :category, description = :description WHERE id = :id AND isBuiltIn = 1")
+    suspend fun updateBuiltInMeta(id: String, name: String, category: String, description: String)
 
     @Query("DELETE FROM luts WHERE id = :id AND isBuiltIn = 0")
     suspend fun deleteCustomLut(id: String)

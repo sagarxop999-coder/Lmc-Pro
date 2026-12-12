@@ -34,6 +34,9 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyHorizontalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
@@ -54,13 +58,18 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -82,6 +91,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -110,6 +120,7 @@ import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CameraScreen(
     viewModel: LmcCameraViewModel,
@@ -123,6 +134,7 @@ fun CameraScreen(
 
     val cameraState by viewModel.cameraState.collectAsStateWithLifecycle()
     val allLuts by viewModel.allLuts.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
     val activeLut by viewModel.activeLut.collectAsStateWithLifecycle()
     val activeLutIntensity by viewModel.activeLutIntensity.collectAsStateWithLifecycle()
     val exportSettings by viewModel.exportSettings.collectAsStateWithLifecycle()
@@ -165,6 +177,7 @@ fun CameraScreen(
     }
 
     var showZoomSlider by remember { mutableStateOf(false) }
+    var showLutPickerSheet by remember { mutableStateOf(false) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
 
     LaunchedEffect(focusTapOffset) {
@@ -181,11 +194,12 @@ fun CameraScreen(
         }
     }
 
-    // Bind CameraX whenever lensFacing, mode, video quality, stabilization, or permission changes
+    val isVideoMode = cameraState.captureMode == CaptureMode.VIDEO
+    // Bind CameraX whenever lensFacing, photo/video mode switch, video quality, stabilization, or permission changes
     LaunchedEffect(
         hasCameraPermission,
         cameraState.lensFacing,
-        cameraState.captureMode,
+        isVideoMode,
         exportSettings.videoQualityMode,
         exportSettings.enableStabilization
     ) {
@@ -195,7 +209,7 @@ fun CameraScreen(
                 previewView = previewView,
                 lensFacing = cameraState.lensFacing,
                 flashMode = cameraState.flashMode,
-                videoMode = cameraState.captureMode == CaptureMode.VIDEO,
+                videoMode = isVideoMode,
                 videoQualityMode = exportSettings.videoQualityMode,
                 enableStabilization = exportSettings.enableStabilization,
                 onCapabilitiesReady = { caps -> viewModel.onCapabilitiesUpdated(caps) },
@@ -394,7 +408,16 @@ fun CameraScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (exportSettings.enableUltraHdr) {
+                        if (activeLut != null) {
+                            TelemetryBadge(
+                                text = "${activeLut!!.name} ${(activeLutIntensity * 100).toInt()}%",
+                                color = Color(activeLut!!.accentHex),
+                                containerColor = Color.Black.copy(alpha = 0.72f),
+                                modifier = Modifier
+                                    .clickable { showLutPickerSheet = true }
+                                    .testTag("top_active_lut_badge")
+                            )
+                        } else if (exportSettings.enableUltraHdr) {
                             TelemetryBadge(
                                 text = "HDR+",
                                 color = GoldHdr,
@@ -486,18 +509,25 @@ fun CameraScreen(
                 }
             }
 
-            // Center Processing HUD (4s computational pipeline with Cancel)
+            // Center Sparkling Diamond VFX Processing HUD
             AnimatedVisibility(
                 visible = cameraState.isCapturingOrProcessing && cameraState.captureProgress != null,
                 enter = fadeIn(),
                 exit = fadeOut(),
-                modifier = Modifier.align(Alignment.Center)
+                modifier = Modifier.fillMaxSize()
             ) {
-                cameraState.captureProgress?.let { prog ->
-                    ProcessingHudCard(
-                        progress = prog,
-                        onCancel = { viewModel.cancelCaptureProcessing() }
-                    )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(AmoledBlack.copy(alpha = 0.42f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    cameraState.captureProgress?.let { prog ->
+                        ProcessingHudCard(
+                            progress = prog,
+                            onCancel = { viewModel.cancelCaptureProcessing() }
+                        )
+                    }
                 }
             }
 
@@ -534,6 +564,20 @@ fun CameraScreen(
                     .padding(top = 8.dp, bottom = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // Dedicated Luts Manu Mode Panel (select category/LUT + intensity, then tap Shutter right below)
+                AnimatedVisibility(visible = cameraState.captureMode == CaptureMode.LUTS_MANU) {
+                    LutsManuModePanel(
+                        allLuts = allLuts,
+                        categories = categories,
+                        activeLut = activeLut,
+                        intensity = activeLutIntensity,
+                        onSelectLut = { viewModel.selectLut(it) },
+                        onIntensityChange = { viewModel.setLutIntensity(it) },
+                        onOpenFullSheet = { showLutPickerSheet = true },
+                        onOpenImport = onOpenLutImport
+                    )
+                }
+
                 // Video quality quick switcher when in Video mode
                 if (cameraState.captureMode == CaptureMode.VIDEO && !cameraState.isRecordingVideo) {
                     Row(
@@ -638,76 +682,109 @@ fun CameraScreen(
                     }
                 }
 
-                // Quick LUT Carousel Strip (includes iPhone 16 Pro, Color Grading, 8K Clarity, Cinematic + Custom .cube)
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(vertical = 6.dp)
-                ) {
-                    item {
-                        LutQuickChip(
-                            name = "Natural Off",
-                            selected = activeLut == null,
-                            accent = TextSecondary,
-                            onClick = { viewModel.selectLut(null) },
-                            testTag = "lut_chip_none"
-                        )
-                    }
-                    items(allLuts, key = { it.id }) { lut ->
-                        LutQuickChip(
-                            name = lut.name,
-                            selected = activeLut?.id == lut.id,
-                            accent = Color(lut.accentHex),
-                            onClick = { viewModel.selectLut(lut) },
-                            testTag = "lut_chip_${lut.id}"
-                        )
-                    }
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = SlateCard,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, PixelBlue.copy(alpha = 0.6f)),
-                            modifier = Modifier
-                                .clickable { onOpenLutImport() }
-                                .testTag("lut_chip_import")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                // Quick LUT Carousel Strip (shown outside Luts Manu mode since Luts Manu shows the expanded panel)
+                if (cameraState.captureMode != CaptureMode.LUTS_MANU) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    ) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = PixelBlue.copy(alpha = 0.18f),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, PixelBlue),
+                                modifier = Modifier
+                                    .clickable { showLutPickerSheet = true }
+                                    .testTag("camera_open_lut_sheet_button")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.ColorLens,
-                                    contentDescription = null,
-                                    tint = PixelBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("+ .CUBE", style = MaterialTheme.typography.labelSmall, color = PixelBlue)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Collections,
+                                        contentDescription = "Select LUT or XML preset",
+                                        tint = PixelBlue,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("LUTs (${allLuts.size})", style = MaterialTheme.typography.labelSmall, color = PixelBlue, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        item {
+                            LutQuickChip(
+                                name = "Natural Off",
+                                selected = activeLut == null,
+                                accent = TextSecondary,
+                                onClick = { viewModel.selectLut(null) },
+                                testTag = "lut_chip_none"
+                            )
+                        }
+                        items(allLuts, key = { it.id }) { lut ->
+                            LutQuickChip(
+                                name = lut.name,
+                                selected = activeLut?.id == lut.id,
+                                accent = Color(lut.accentHex),
+                                onClick = { viewModel.selectLut(lut) },
+                                testTag = "lut_chip_${lut.id}"
+                            )
+                        }
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = SlateCard,
+                                border = androidx.compose.foundation.BorderStroke(1.dp, PixelBlue.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .clickable { onOpenLutImport() }
+                                    .testTag("lut_chip_import")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ColorLens,
+                                        contentDescription = null,
+                                        tint = PixelBlue,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("+ LUT/XML", style = MaterialTheme.typography.labelSmall, color = PixelBlue)
+                                }
                             }
                         }
                     }
                 }
 
                 // Mode Switcher Row
-                Row(
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                        .padding(vertical = 4.dp)
                 ) {
-                    CaptureMode.entries.forEach { mode ->
+                    items(CaptureMode.entries, key = { it.name }) { mode ->
                         val active = cameraState.captureMode == mode
-                        Text(
-                            text = mode.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (active) PixelBlue else TextSecondary,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) PixelBlue.copy(alpha = 0.20f) else Color.Transparent,
+                            border = if (active) androidx.compose.foundation.BorderStroke(1.dp, PixelBlue.copy(alpha = 0.6f)) else null,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable { viewModel.setCaptureMode(mode) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
                                 .testTag("mode_${mode.name}")
-                        )
+                        ) {
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (active) PixelBlue else TextSecondary,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
 
@@ -818,6 +895,485 @@ fun CameraScreen(
                 }
             }
         }
+
+        // Full In-Camera LUT & XML Selector Modal Sheet
+        if (showLutPickerSheet) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            var selectedCatFilter by remember { mutableStateOf("All") }
+            val prioritizedCategories = remember(categories) {
+                val priorityOrder = listOf("LMC XML Configs", "Rural HDR", "Imported")
+                categories.sortedBy { cat ->
+                    val idx = priorityOrder.indexOf(cat.name)
+                    if (idx >= 0) idx else 100
+                }
+            }
+            val filteredSheetLuts = remember(allLuts, selectedCatFilter) {
+                val base = when (selectedCatFilter) {
+                    "All" -> allLuts
+                    "My Pack" -> allLuts.filter {
+                        it.category == "LMC XML Configs" || it.category == "Rural HDR" || !it.isBuiltIn
+                    }
+                    "Favorites" -> allLuts.filter { it.isFavorite }
+                    else -> allLuts.filter { it.category == selectedCatFilter }
+                }
+                base.sortedByDescending { lut ->
+                    val packBoost = if (lut.category == "LMC XML Configs" || lut.category == "Rural HDR" || !lut.isBuiltIn) 10_000L else 0L
+                    packBoost + lut.createdAt
+                }
+            }
+            ModalBottomSheet(
+                onDismissRequest = { showLutPickerSheet = false },
+                sheetState = sheetState,
+                containerColor = ObsidianSurface,
+                contentColor = TextPrimary
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Select LUT / XML & Shoot", style = MaterialTheme.typography.titleMedium, color = TextPrimary, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = activeLut?.let { "Active: ${it.name} (${(activeLutIntensity * 100).toInt()}%)" } ?: "No LUT selected (Natural sensor)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PixelBlue
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                showLutPickerSheet = false
+                                onOpenLutImport()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = PixelBlue, contentColor = AmoledBlack),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("sheet_import_lut_button")
+                        ) {
+                            Text("+ Import .CUBE/.XML", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if (activeLut != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Intensity", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Slider(
+                                value = activeLutIntensity,
+                                onValueChange = { viewModel.setLutIntensity(it) },
+                                valueRange = 0f..1f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = PixelBlue,
+                                    activeTrackColor = PixelBlue,
+                                    inactiveTrackColor = SubtleOutline
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 8.dp)
+                            )
+                            Text("${(activeLutIntensity * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = PixelBlue, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = selectedCatFilter == "All",
+                                onClick = { selectedCatFilter = "All" },
+                                label = { Text("All (${allLuts.size})") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = selectedCatFilter == "My Pack",
+                                onClick = { selectedCatFilter = "My Pack" },
+                                label = { Text("My File Pack") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = selectedCatFilter == "Favorites",
+                                onClick = { selectedCatFilter = "Favorites" },
+                                label = { Text("Favorites") }
+                            )
+                        }
+                        items(prioritizedCategories, key = { it.name }) { cat ->
+                            FilterChip(
+                                selected = selectedCatFilter == cat.name,
+                                onClick = { selectedCatFilter = cat.name },
+                                label = { Text(cat.name) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PixelBlue.copy(alpha = 0.22f),
+                                    selectedLabelColor = PixelBlue
+                                )
+                            )
+                        }
+                    }
+
+                    androidx.compose.foundation.lazy.LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(290.dp)
+                    ) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (activeLut == null) PixelBlue.copy(alpha = 0.16f) else SlateCard,
+                                border = androidx.compose.foundation.BorderStroke(1.dp, if (activeLut == null) PixelBlue else SubtleOutline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        viewModel.selectLut(null)
+                                        showLutPickerSheet = false
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Natural Off (No LUT)", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    if (activeLut == null) {
+                                        TelemetryBadge(text = "ACTIVE", color = PixelBlue, containerColor = AmoledBlack)
+                                    }
+                                }
+                            }
+                        }
+                        items(filteredSheetLuts, key = { it.id }) { lut ->
+                            val selected = activeLut?.id == lut.id
+                            val accent = Color(lut.accentHex)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) accent.copy(alpha = 0.16f) else SlateCard,
+                                border = androidx.compose.foundation.BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accent else SubtleOutline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        viewModel.selectLut(lut)
+                                        showLutPickerSheet = false
+                                    }
+                                    .testTag("sheet_lut_item_${lut.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(accent)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column {
+                                            Text(lut.name, style = MaterialTheme.typography.titleSmall, color = TextPrimary, fontWeight = FontWeight.Bold)
+                                            Text(lut.category, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                        }
+                                    }
+                                    TelemetryBadge(
+                                        text = if (selected) "READY TO SHOOT" else "SELECT",
+                                        color = if (selected) OpticalGreen else accent,
+                                        containerColor = AmoledBlack
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LutsManuModePanel(
+    allLuts: List<LutEntity>,
+    categories: List<com.example.data.LutCategoryEntity>,
+    activeLut: LutEntity?,
+    intensity: Float,
+    onSelectLut: (LutEntity?) -> Unit,
+    onIntensityChange: (Float) -> Unit,
+    onOpenFullSheet: () -> Unit,
+    onOpenImport: () -> Unit
+) {
+    val myPackLuts = remember(allLuts) {
+        allLuts.filter {
+            it.category == "LMC XML Configs" || it.category == "Rural HDR" || !it.isBuiltIn
+        }.sortedByDescending { it.createdAt }
+    }
+    val orderedCategories = remember(categories) {
+        val priorityOrder = listOf("LMC XML Configs", "Rural HDR", "Imported")
+        categories.sortedBy { cat ->
+            val idx = priorityOrder.indexOf(cat.name)
+            if (idx >= 0) idx else 100
+        }
+    }
+
+    var selectedCategory by remember { mutableStateOf("My Pack") }
+    val visibleLuts = remember(allLuts, myPackLuts, selectedCategory) {
+        when (selectedCategory) {
+            "My Pack" -> myPackLuts.ifEmpty { allLuts }
+            "All" -> allLuts.sortedByDescending { lut ->
+                val packBoost = if (lut.category == "LMC XML Configs" || lut.category == "Rural HDR" || !lut.isBuiltIn) 10_000L else 0L
+                packBoost + lut.createdAt
+            }
+            "Favorites" -> allLuts.filter { it.isFavorite }
+            else -> allLuts.filter { it.category == selectedCategory }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = ObsidianSurface.copy(alpha = 0.94f),
+        border = androidx.compose.foundation.BorderStroke(1.dp, PixelBlue.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .testTag("luts_manu_panel")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.ColorLens,
+                        contentDescription = null,
+                        tint = PixelBlue,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Luts Manu",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (activeLut == null) PixelBlue else SlateCard,
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            if (activeLut == null) PixelBlue else SubtleOutline
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelectLut(null) }
+                            .testTag("luts_manu_none")
+                    ) {
+                        Text(
+                            text = "Off",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (activeLut == null) AmoledBlack else TextSecondary,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = SlateCard,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, SubtleOutline),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onOpenFullSheet() }
+                            .testTag("luts_manu_browse_all")
+                    ) {
+                        Text(
+                            text = "All (${allLuts.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = PixelBlue.copy(alpha = 0.20f),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, PixelBlue),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onOpenImport() }
+                            .testTag("luts_manu_import_button")
+                    ) {
+                        Text(
+                            text = "+ Import",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PixelBlue,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Category Filter Strip (My Pack 16 first so user-uploaded XML & Rural HDR files are front & center)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item {
+                    LutsManuFilterChip(
+                        label = "My Pack (${myPackLuts.size})",
+                        selected = selectedCategory == "My Pack",
+                        onClick = { selectedCategory = "My Pack" }
+                    )
+                }
+                item {
+                    LutsManuFilterChip(
+                        label = "All (${allLuts.size})",
+                        selected = selectedCategory == "All",
+                        onClick = { selectedCategory = "All" }
+                    )
+                }
+                item {
+                    LutsManuFilterChip(
+                        label = "Favorites",
+                        selected = selectedCategory == "Favorites",
+                        onClick = { selectedCategory = "Favorites" }
+                    )
+                }
+                items(orderedCategories, key = { it.name }) { cat ->
+                    LutsManuFilterChip(
+                        label = cat.name,
+                        selected = selectedCategory == cat.name,
+                        onClick = { selectedCategory = cat.name }
+                    )
+                }
+            }
+
+            // 2-Row Selectable LUT Cards Grid for instant side-by-side browsing above the shutter
+            LazyHorizontalGrid(
+                rows = GridCells.Fixed(2),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(106.dp)
+            ) {
+                gridItems(visibleLuts, key = { it.id }) { lut ->
+                    val isSelected = activeLut?.id == lut.id
+                    val accent = Color(lut.accentHex)
+                    val tagLabel = when (lut.category) {
+                        "LMC XML Configs" -> "XML LUT"
+                        "Rural HDR" -> "Rural HDR"
+                        else -> lut.category
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) accent.copy(alpha = 0.28f) else SlateCard,
+                        border = androidx.compose.foundation.BorderStroke(
+                            if (isSelected) 1.5.dp else 1.dp,
+                            if (isSelected) accent else SubtleOutline
+                        ),
+                        modifier = Modifier
+                            .width(142.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectLut(lut) }
+                            .testTag("luts_manu_item_${lut.id}")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(accent)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = lut.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isSelected) TextPrimary else TextSecondary,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = tagLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) accent else TextSecondary.copy(alpha = 0.72f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Inline Intensity Slider when a LUT is active
+            if (activeLut != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Strength",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                    Slider(
+                        value = intensity,
+                        onValueChange = onIntensityChange,
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = PixelBlue,
+                            activeTrackColor = PixelBlue,
+                            inactiveTrackColor = SubtleOutline
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(28.dp)
+                            .padding(horizontal = 8.dp)
+                            .testTag("luts_manu_intensity_slider")
+                    )
+                    Text(
+                        text = "${(intensity * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PixelBlue,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LutsManuFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (selected) PixelBlue else SlateCard,
+        modifier = Modifier.clickable { onClick() }
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) AmoledBlack else TextSecondary,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+        )
     }
 }
 

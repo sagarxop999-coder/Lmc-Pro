@@ -44,6 +44,7 @@ import java.io.File
 
 enum class CaptureMode(val label: String) {
     PHOTO("Photo"),
+    LUTS_MANU("Luts Manu"),
     VIDEO("Video"),
     NIGHT("Night"),
     SUPER_ZOOM("26x Zoom")
@@ -213,6 +214,11 @@ class LmcCameraViewModel(application: Application) : AndroidViewModel(applicatio
         if (mode == CaptureMode.NIGHT) {
             updateAdjustments(adjustments.value.copy(lowLightBoost = true))
         }
+        if (mode == CaptureMode.LUTS_MANU && activeLut.value == null) {
+            allLuts.value.firstOrNull()?.let { firstLut ->
+                selectLut(firstLut)
+            }
+        }
     }
 
     fun toggleLensFacing() {
@@ -328,8 +334,8 @@ class LmcCameraViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 val loadedLut = currentLutEntity?.let { getOrLoadCubeLut(it) }
-                // ~4s precision computational render when LUT is active as requested, or fast natural pacing
-                val targetPacingMs = if (currentLutEntity != null) 3800L else 0L
+                // Smooth ~1.8s diamond VFX showcase pacing when LUT is active without feeling sluggish
+                val targetPacingMs = if (currentLutEntity != null) 1800L else 0L
 
                 val superResForZoom = when {
                     zoomTelemetry.requestedZoom >= 10f -> SuperResScale.X4

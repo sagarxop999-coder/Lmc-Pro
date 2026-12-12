@@ -1,0 +1,19 @@
+LMC 8 HDR XML STARTER TEMPLATES
+
+Files:
+- LMC8_4K_HDR_TEMPLATE.xml
+- LMC8_8K_HDR_TEMPLATE.xml
+
+IMPORTANT:
+These are downloadable XML starter templates, NOT verified working LMC configs.
+LMC/GCam XML preference names and schema vary by mod/version/device.
+Do not expect these templates to change HDR, resolution, sharpness, or camera quality.
+
+To create working configs:
+1. Open your exact LMC version.
+2. Export/save a working XML config from that app.
+3. Share that exported XML so its real preference structure can be adapted.
+4. Test the adapted config on your device.
+
+A LUT (.cube) changes color grading; an LMC XML config stores app-specific settings.
+A config cannot create true 8K sensor capture if the hardware/app does not support it.
