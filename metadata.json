@@ -1,0 +1,6 @@
+{
+  "name": "LMC 8 Camera",
+  "description": "Professional Android camera and computational photography engine featuring 3D .CUBE LUT import & presets, 26x hybrid zoom, AI super resolution upscaling (2x/4x/8x), Ultra HDR processing, and 4K/8K video capture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

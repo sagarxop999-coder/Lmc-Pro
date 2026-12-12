@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">LMC 8 Camera</string>
+    <string name="cd_capture_photo">Capture photo</string>
+    <string name="cd_record_video">Record video</string>
+    <string name="cd_switch_camera">Switch camera lens</string>
+    <string name="cd_flash_toggle">Toggle flash</string>
+    <string name="cd_open_gallery">Open saved media gallery</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_import_cube">Import .CUBE LUT file</string>
+    <string name="cd_favorite_lut">Toggle favorite LUT</string>
+    <string name="cd_cancel_processing">Cancel image processing</string>
+    <string name="camera_permission_title">Camera Access Required</string>
+    <string name="camera_permission_desc">LMC 8 Camera needs camera permission to display the live optical viewfinder, 26x zoom controls, and 3D LUT previews.</string>
+    <string name="grant_permission">Enable Camera</string>
+    <string name="upscale_disclosure">AI Super Resolution computationally reconstructs upscaled pixels (2x/4x/8x) for clarity and edge detail. Upscaled resolution is distinct from native sensor resolution.</string>
+</resources>
